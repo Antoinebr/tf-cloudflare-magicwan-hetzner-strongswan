@@ -1,0 +1,215 @@
+- name: Setup StrongSwan — IPsec tunnel to Cloudflare Magic WAN (hetzner)
+  hosts: hetzner
+  become: true
+  gather_facts: true
+  # CF doc reference: https://developers.cloudflare.com/cloudflare-wan/configuration/manually/third-party/strongswan/
+
+  tasks:
+    - name: APT update
+      ansible.builtin.apt:
+        update_cache: true
+
+    - name: Install strongSwan and the OpenSSL plugin (required for ECP384)
+      ansible.builtin.apt:
+        name:
+          - strongswan
+          - libstrongswan-standard-plugins
+        state: present
+
+    # -------------------------------------------------------------------------
+    # strongswan.conf
+    # install_routes = no : mandatory when using VTI
+    # Without this, StrongSwan installs its own routes which conflict
+    # with those managed by the ipsec-vti.sh script
+    # -------------------------------------------------------------------------
+    - name: Configure /etc/strongswan.conf
+      ansible.builtin.copy:
+        dest: /etc/strongswan.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          charon {
+              load_modular = yes
+              install_routes = no
+              install_virtual_ip = no
+
+              plugins {
+                  include strongswan.d/charon/*.conf
+              }
+          }
+
+          include strongswan.d/*.conf
+      notify: restart strongswan
+
+    # -------------------------------------------------------------------------
+    # ipsec.conf
+    # leftsubnet/rightsubnet = 0.0.0.0/0 : required by Cloudflare Magic WAN
+    # replay_window = 0 : disables anti-replay
+    #   → CF anycast sends health checks from multiple PoPs simultaneously
+    #   → ESP sequence numbers arrive out of order
+    #   → without this parameter, StrongSwan drops them (false positive anti-replay)
+    # -------------------------------------------------------------------------
+    - name: Write /etc/ipsec.conf
+      ansible.builtin.copy:
+        dest: /etc/ipsec.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          config setup
+              charondebug="ike 1, knl 1, cfg 1"
+              uniqueids = yes
+
+          conn %default
+              ikelifetime=24h
+              rekey=yes
+              reauth=no
+              keyexchange=ikev2
+              authby=secret
+              dpdaction=restart
+              closeaction=restart
+
+          conn cloudflare-magic-wan
+              auto=start
+              type=tunnel
+              fragmentation=no
+
+              leftauth=psk
+              left=%any
+              leftid={{ cf_tunnel_fqdn }}
+              leftsubnet=0.0.0.0/0
+
+              right={{ cf_magic_wan_endpoint }}
+              rightid={{ cf_magic_wan_endpoint }}
+              rightsubnet=0.0.0.0/0
+              rightauth=psk
+
+              ike={{ ipsec_ike }}
+              esp={{ ipsec_esp }}
+
+              replay_window=0
+              mark_in=42
+              mark_out=42
+              leftupdown=/etc/strongswan.d/ipsec-vti.sh
+      notify: restart strongswan
+
+    # -------------------------------------------------------------------------
+    # ipsec.secrets — PSK shared with Cloudflare
+    # -------------------------------------------------------------------------
+    - name: Write /etc/ipsec.secrets
+      ansible.builtin.copy:
+        dest: /etc/ipsec.secrets
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          {{ cf_tunnel_fqdn }} {{ cf_magic_wan_endpoint }} : PSK "{{ ipsec_psk }}"
+      notify: restart strongswan
+
+    # -------------------------------------------------------------------------
+    # VTI script — ipsec-vti.sh
+    #
+    # Automatically called by StrongSwan when the tunnel comes up or goes down.
+    #
+    # up-client:
+    #   - Creates the vti0 interface
+    #   - Assigns the local tunnel IP (10.254.0.1/30) for CF health checks
+    #     → CF pings 10.254.0.1 from 10.254.0.0 in bidirectional mode
+    #   - viatunicmp table: forces health check replies back through vti0
+    #   - East-west route to the homeleft LXC (10.210.0.0/24)
+    #   - Return route for WARP clients (100.64.0.0/10)
+    # -------------------------------------------------------------------------
+    - name: Create the script /etc/strongswan.d/ipsec-vti.sh
+      ansible.builtin.copy:
+        dest: /etc/strongswan.d/ipsec-vti.sh
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/bash
+
+          set -o nounset
+          set -o errexit
+
+          VTI_IF="vti0"
+
+          case "${PLUTO_VERB}" in
+              up-client)
+                  # Guard: if vti0 already exists (e.g. restart without down), recreate it cleanly
+                  if ip link show "${VTI_IF}" &>/dev/null; then
+                      ip tunnel del "${VTI_IF}" || true
+                  fi
+
+                  # Create the virtual tunnel interface
+                  ip tunnel add "${VTI_IF}" local "${PLUTO_ME}" remote "${PLUTO_PEER}" mode vti \
+                      key "${PLUTO_MARK_OUT%%/*}"
+                  ip link set "${VTI_IF}" up
+
+                  # Tunnel interface IP on the VM side (bidirectional health check)
+                  # CF pings 10.254.0.1 from 10.254.0.0
+                  ip addr add {{ cf_vti_ip_local }}/{{ cf_vti_prefix }} dev "${VTI_IF}"
+
+                  # Disable xfrm policies on vti0
+                  sysctl -w "net.ipv4.conf.${VTI_IF}.disable_policy=1"
+                  sysctl -w "net.ipv4.conf.${VTI_IF}.rp_filter=0"
+                  sysctl -w "net.ipv4.conf.all.rp_filter=0"
+
+                  # viatunicmp table: health check replies go back through the tunnel
+                  ip rule show | grep -q "from {{ cf_vti_ip_local }} lookup viatunicmp" || \
+                      ip rule add from {{ cf_vti_ip_local }} lookup viatunicmp
+                  ip route replace default dev "${VTI_IF}" table viatunicmp
+
+                  # East-west route to the homeleft LXC via Magic WAN
+                  ip route replace {{ homeleft_network }} dev "${VTI_IF}" src {{ hetzner_private_ip }}
+
+                  # Return route for WARP clients
+                  # Without this, replies to WARP pings would go out through eth0 (internet)
+                  ip route replace {{ warp_network }} dev "${VTI_IF}"
+                  ;;
+
+              down-client)
+                  ip rule del from {{ cf_vti_ip_local }} lookup viatunicmp 2>/dev/null || true
+                  ip route del default dev "${VTI_IF}" table viatunicmp 2>/dev/null || true
+                  ip route del {{ homeleft_network }} dev "${VTI_IF}" 2>/dev/null || true
+                  ip route del {{ warp_network }} dev "${VTI_IF}" 2>/dev/null || true
+                  ip tunnel del "${VTI_IF}" 2>/dev/null || true
+                  ;;
+          esac
+
+          echo "executed"
+
+    # -------------------------------------------------------------------------
+    # viatunicmp routing table (200)
+    # -------------------------------------------------------------------------
+    - name: Add the viatunicmp routing table to /etc/iproute2/rt_tables
+      ansible.builtin.lineinfile:
+        path: /etc/iproute2/rt_tables
+        line: "200 viatunicmp"
+        state: present
+
+    # -------------------------------------------------------------------------
+    # ip_forward + rp_filter
+    # -------------------------------------------------------------------------
+    - name: Enable IPv4 forwarding and disable rp_filter (persistent)
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-magic-wan.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          net.ipv4.ip_forward=1
+          net.ipv4.conf.all.rp_filter=0
+          net.ipv4.conf.default.rp_filter=0
+      notify: apply sysctl
+
+  handlers:
+    - name: restart strongswan
+      ansible.builtin.service:
+        name: strongswan-starter
+        state: restarted
+        enabled: true
+
+    - name: apply sysctl
+      ansible.builtin.command: sysctl --system
+      failed_when: false
